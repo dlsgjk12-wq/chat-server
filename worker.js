@@ -6,6 +6,11 @@ const CORS_HEADERS = {
 
 const RECONNECT_GRACE_MS = 45000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+// Cloudflare Secrets/Vars에 ADMIN_KEY가 있으면 우선 사용하고, 없으면 아래 기본값을 사용합니다.
+const FALLBACK_ADMIN_KEY = "8472916305
+
+
+";
 
 export class MatchHub {
   constructor(state, env) {
@@ -15,6 +20,17 @@ export class MatchHub {
     this.queue = [];
     this.rooms = new Map();
     this.disconnectTimers = new Map();
+  }
+
+  getAdminKey() {
+    const envKey = this.env && typeof this.env.ADMIN_KEY === "string" ? this.env.ADMIN_KEY.trim() : "";
+    return envKey || FALLBACK_ADMIN_KEY;
+  }
+
+  isValidAdminKey(providedKey) {
+    const key = String(providedKey || "");
+    const expected = this.getAdminKey();
+    return Boolean(key) && key === expected;
   }
 
   sendJson(ws, payload) {
@@ -221,6 +237,16 @@ export class MatchHub {
 
     const url = new URL(request.url);
 
+    // 0. 제작자 비밀번호 검증
+    if (url.pathname === "/board/admin/auth" && request.method === "POST") {
+      let body = {};
+      try { body = await request.json(); } catch (_) {}
+      if (!this.isValidAdminKey(body.adminKey)) {
+        return this.jsonResponse({ ok: false, error: "INVALID_ADMIN_KEY" }, 401);
+      }
+      return this.jsonResponse({ ok: true, admin: true });
+    }
+
     // 1. 게시판 글 목록 조회 (7일 지난 글 자동 제거 후 반환)
     if (url.pathname === "/board" && request.method === "GET") {
       const posts = await this.getBoardPosts();
@@ -279,15 +305,50 @@ export class MatchHub {
       return this.jsonResponse({ ok: true, posts: saved });
     }
 
-    // 4. 게시판 글 삭제 (본인 글만)
+    // 4. 게시판 댓글 삭제 (인증된 제작자만 가능)
+    if (url.pathname === "/board/comment/delete" && request.method === "POST") {
+      let body = {};
+      try { body = await request.json(); } catch (_) {}
+      const postId = String(body.postId || "");
+      const commentId = String(body.commentId || "");
+
+      if (!this.isValidAdminKey(body.adminKey)) {
+        return this.jsonResponse({ ok: false, error: "UNAUTHORIZED" }, 403);
+      }
+
+      const posts = await this.getBoardPosts();
+      const target = posts.find((p) => p.id === postId);
+      if (!target) return this.jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
+
+      target.comments = (Array.isArray(target.comments) ? target.comments : []).filter(
+        (c) => c.id !== commentId
+      );
+
+      const saved = await this.saveBoardPosts(posts);
+      this.broadcastBoardUpdate(saved);
+      return this.jsonResponse({ ok: true, posts: saved });
+    }
+
+    // 5. 게시판 글 삭제 (본인 글이거나 인증된 제작자일 때만 가능)
     if (url.pathname === "/board/delete" && request.method === "POST") {
       let body = {};
       try { body = await request.json(); } catch (_) {}
       const postId = String(body.postId || "");
       const authorId = String(body.authorId || "");
+      const isAdmin = this.isValidAdminKey(body.adminKey);
 
       const posts = await this.getBoardPosts();
-      const filtered = posts.filter((p) => !(p.id === postId && p.authorId === authorId));
+      const target = posts.find((p) => p.id === postId);
+      if (!target) {
+        return this.jsonResponse({ ok: true, posts });
+      }
+
+      const canDelete = isAdmin || (authorId && target.authorId === authorId);
+      if (!canDelete) {
+        return this.jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+      }
+
+      const filtered = posts.filter((p) => p.id !== postId);
       const saved = await this.saveBoardPosts(filtered);
       this.broadcastBoardUpdate(saved);
       return this.jsonResponse({ ok: true, posts: saved });
