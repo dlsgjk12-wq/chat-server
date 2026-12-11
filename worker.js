@@ -84,10 +84,22 @@ export class MatchHub {
     }
   }
 
+  hasSharedUnit(a, b) {
+    const listA = Array.isArray(a.units) ? a.units : [];
+    const listB = Array.isArray(b.units) ? b.units : [];
+    if (!listA.length || !listB.length) return false;
+    return listA.some((u) => listB.includes(u));
+  }
+
   isCompatible(a, b) {
-    const aOk = a.matchLangMode === "all" || a.lang === b.lang;
-    const bOk = b.matchLangMode === "all" || b.lang === a.lang;
-    return aOk && bOk;
+    const langOkA = a.matchLangMode === "all" || a.lang === b.lang;
+    const langOkB = b.matchLangMode === "all" || b.lang === a.lang;
+    if (!langOkA || !langOkB) return false;
+
+    const shared = this.hasSharedUnit(a, b);
+    const unitOkA = a.matchUnitMode !== "same_unit" || shared;
+    const unitOkB = b.matchUnitMode !== "same_unit" || shared;
+    return unitOkA && unitOkB;
   }
 
   tryMatch(clientId) {
@@ -133,7 +145,6 @@ export class MatchHub {
     return false;
   }
 
-  // 명시적 퇴장 또는 유예 시간 만료 시 방 정리
   closeRoomCompletely(clientId, notifyPartner = true) {
     this.clearDisconnectTimer(clientId);
     const s = this.sessions.get(clientId);
@@ -162,7 +173,6 @@ export class MatchHub {
     }
   }
 
-  // 소켓이 잠깐 끊겼을 때 유예 시간 동안 방 유지
   scheduleGraceLeave(clientId, ws) {
     const current = this.sessions.get(clientId);
     if (current && current.ws === ws) {
@@ -191,6 +201,11 @@ export class MatchHub {
     }, RECONNECT_GRACE_MS);
 
     this.disconnectTimers.set(clientId, timer);
+  }
+
+  normalizeUnits(units) {
+    if (!Array.isArray(units)) return [];
+    return units.map((u) => String(u || "").slice(0, 40)).filter(Boolean).slice(0, 2);
   }
 
   jsonResponse(data, status = 200) {
@@ -303,6 +318,7 @@ export class MatchHub {
       const nick = (url.searchParams.get("nick") || "앙스타 P").slice(0, 40);
       const lang = url.searchParams.get("lang") || "ko";
       const matchLangMode = url.searchParams.get("matchLangMode") === "same" ? "same" : "all";
+      const matchUnitMode = url.searchParams.get("matchUnitMode") === "same_unit" ? "same_unit" : "all";
 
       this.clearDisconnectTimer(clientId);
 
@@ -319,8 +335,10 @@ export class MatchHub {
         this.sessions.set(clientId, {
           ws: server,
           nick,
+          units: prev.units || [],
           lang,
           matchLangMode,
+          matchUnitMode,
           state: "chat",
           roomId: activeRoomId,
           partnerId: activePartnerId
@@ -334,8 +352,10 @@ export class MatchHub {
         this.sessions.set(clientId, {
           ws: server,
           nick,
+          units: [],
           lang,
           matchLangMode,
+          matchUnitMode,
           state: "lobby",
           roomId: null,
           partnerId: null
@@ -361,8 +381,10 @@ export class MatchHub {
           this.removeFromQueue(clientId);
           this.closeRoomCompletely(clientId, true);
           if (msg.nick) s.nick = String(msg.nick).slice(0, 40);
+          if (Array.isArray(msg.units)) s.units = this.normalizeUnits(msg.units);
           if (msg.lang) s.lang = String(msg.lang);
           if (msg.matchLangMode) s.matchLangMode = msg.matchLangMode === "same" ? "same" : "all";
+          if (msg.matchUnitMode) s.matchUnitMode = msg.matchUnitMode === "same_unit" ? "same_unit" : "all";
           s.state = "lobby";
           return;
         }
@@ -370,8 +392,10 @@ export class MatchHub {
         if (msg.type === "join_queue" || msg.type === "rematch") {
           this.closeRoomCompletely(clientId, true);
           if (msg.nick) s.nick = String(msg.nick).slice(0, 40);
+          if (Array.isArray(msg.units)) s.units = this.normalizeUnits(msg.units);
           if (msg.lang) s.lang = String(msg.lang);
           if (msg.matchLangMode) s.matchLangMode = msg.matchLangMode === "same" ? "same" : "all";
+          if (msg.matchUnitMode) s.matchUnitMode = msg.matchUnitMode === "same_unit" ? "same_unit" : "all";
           s.state = "queue";
           if (!this.queue.includes(clientId)) this.queue.push(clientId);
           this.tryMatch(clientId);
