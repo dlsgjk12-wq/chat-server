@@ -7,7 +7,7 @@ const CORS_HEADERS = {
 const RECONNECT_GRACE_MS = 45000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 // Cloudflare Secrets/Vars에 ADMIN_KEY가 있으면 우선 사용하고, 없으면 아래 기본값을 사용합니다.
-const FALLBACK_ADMIN_KEY = "8472916305
+const FALLBACK_ADMIN_KEY = "8472916305"
 
 
 ";
