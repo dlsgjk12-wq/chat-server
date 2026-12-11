@@ -4,6 +4,8 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type"
 };
 
+const RECONNECT_GRACE_MS = 45000;
+
 export class MatchHub {
   constructor(state, env) {
     this.state = state;
@@ -11,13 +13,17 @@ export class MatchHub {
     this.sessions = new Map();
     this.queue = [];
     this.rooms = new Map();
+    this.disconnectTimers = new Map();
   }
 
   sendJson(ws, payload) {
-    if (!ws || ws.readyState !== 1) return;
+    if (!ws || ws.readyState !== 1) return false;
     try {
       ws.send(JSON.stringify(payload));
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   broadcastOnlineCount() {
@@ -59,6 +65,14 @@ export class MatchHub {
     const trimmed = validPosts.slice(0, 50);
     await this.state.storage.put("board_posts", trimmed);
     return trimmed;
+  }
+
+  clearDisconnectTimer(clientId) {
+    const timer = this.disconnectTimers.get(clientId);
+    if (timer) {
+      clearTimeout(timer);
+      this.disconnectTimers.delete(clientId);
+    }
   }
 
   removeFromQueue(clientId) {
@@ -119,7 +133,9 @@ export class MatchHub {
     return false;
   }
 
-  leaveRoom(clientId) {
+  // 명시적 퇴장 또는 유예 시간 만료 시 방 정리
+  closeRoomCompletely(clientId, notifyPartner = true) {
+    this.clearDisconnectTimer(clientId);
     const s = this.sessions.get(clientId);
     if (!s) return;
 
@@ -133,24 +149,48 @@ export class MatchHub {
     if (roomId) this.rooms.delete(roomId);
 
     if (partnerId) {
+      this.clearDisconnectTimer(partnerId);
       const partner = this.sessions.get(partnerId);
       if (partner) {
         partner.roomId = null;
         partner.partnerId = null;
         if (partner.state === "chat") partner.state = "lobby";
-        this.sendJson(partner.ws, { type: "peer_left" });
+        if (notifyPartner) {
+          this.sendJson(partner.ws, { type: "peer_left" });
+        }
       }
     }
   }
 
-  cleanupSession(clientId, ws) {
-    this.removeFromQueue(clientId);
-    this.leaveRoom(clientId);
+  // 소켓이 잠깐 끊겼을 때 유예 시간 동안 방 유지
+  scheduleGraceLeave(clientId, ws) {
     const current = this.sessions.get(clientId);
     if (current && current.ws === ws) {
-      this.sessions.delete(clientId);
+      current.ws = null;
     }
+    this.removeFromQueue(clientId);
     this.broadcastOnlineCount();
+
+    const s = this.sessions.get(clientId);
+    if (!s || !s.roomId || !s.partnerId) {
+      if (s && !s.roomId) {
+        this.sessions.delete(clientId);
+        this.broadcastOnlineCount();
+      }
+      return;
+    }
+
+    this.clearDisconnectTimer(clientId);
+    const timer = setTimeout(() => {
+      this.disconnectTimers.delete(clientId);
+      const latest = this.sessions.get(clientId);
+      if (!latest || latest.ws) return;
+      this.closeRoomCompletely(clientId, true);
+      this.sessions.delete(clientId);
+      this.broadcastOnlineCount();
+    }, RECONNECT_GRACE_MS);
+
+    this.disconnectTimers.set(clientId, timer);
   }
 
   jsonResponse(data, status = 200) {
@@ -264,20 +304,43 @@ export class MatchHub {
       const lang = url.searchParams.get("lang") || "ko";
       const matchLangMode = url.searchParams.get("matchLangMode") === "same" ? "same" : "all";
 
-      const existing = this.sessions.get(clientId);
-      if (existing && existing.ws && existing.ws !== server) {
-        try { existing.ws.close(1000, "reconnected"); } catch (_) {}
+      this.clearDisconnectTimer(clientId);
+
+      const prev = this.sessions.get(clientId);
+      if (prev && prev.ws && prev.ws !== server) {
+        try { prev.ws.close(1000, "reconnected"); } catch (_) {}
       }
 
-      this.sessions.set(clientId, {
-        ws: server,
-        nick,
-        lang,
-        matchLangMode,
-        state: "lobby",
-        roomId: null,
-        partnerId: null
-      });
+      const activeRoomId = prev && prev.roomId ? prev.roomId : null;
+      const activePartnerId = prev && prev.partnerId ? prev.partnerId : null;
+      const partnerSession = activePartnerId ? this.sessions.get(activePartnerId) : null;
+
+      if (activeRoomId && activePartnerId && partnerSession && partnerSession.roomId === activeRoomId) {
+        this.sessions.set(clientId, {
+          ws: server,
+          nick,
+          lang,
+          matchLangMode,
+          state: "chat",
+          roomId: activeRoomId,
+          partnerId: activePartnerId
+        });
+        this.sendJson(server, {
+          type: "rejoined",
+          roomId: activeRoomId,
+          partnerNick: partnerSession.nick
+        });
+      } else {
+        this.sessions.set(clientId, {
+          ws: server,
+          nick,
+          lang,
+          matchLangMode,
+          state: "lobby",
+          roomId: null,
+          partnerId: null
+        });
+      }
 
       this.broadcastOnlineCount();
 
@@ -296,7 +359,7 @@ export class MatchHub {
 
         if (msg.type === "set_lobby") {
           this.removeFromQueue(clientId);
-          this.leaveRoom(clientId);
+          this.closeRoomCompletely(clientId, true);
           if (msg.nick) s.nick = String(msg.nick).slice(0, 40);
           if (msg.lang) s.lang = String(msg.lang);
           if (msg.matchLangMode) s.matchLangMode = msg.matchLangMode === "same" ? "same" : "all";
@@ -305,7 +368,7 @@ export class MatchHub {
         }
 
         if (msg.type === "join_queue" || msg.type === "rematch") {
-          this.leaveRoom(clientId);
+          this.closeRoomCompletely(clientId, true);
           if (msg.nick) s.nick = String(msg.nick).slice(0, 40);
           if (msg.lang) s.lang = String(msg.lang);
           if (msg.matchLangMode) s.matchLangMode = msg.matchLangMode === "same" ? "same" : "all";
@@ -321,7 +384,7 @@ export class MatchHub {
         }
 
         if (msg.type === "leave_room") {
-          this.leaveRoom(clientId);
+          this.closeRoomCompletely(clientId, true);
           return;
         }
 
@@ -352,11 +415,11 @@ export class MatchHub {
       });
 
       server.addEventListener("close", () => {
-        this.cleanupSession(clientId, server);
+        this.scheduleGraceLeave(clientId, server);
       });
 
       server.addEventListener("error", () => {
-        this.cleanupSession(clientId, server);
+        this.scheduleGraceLeave(clientId, server);
       });
 
       return new Response(null, { status: 101, webSocket: client });
