@@ -5,6 +5,7 @@ const CORS_HEADERS = {
 };
 
 const RECONNECT_GRACE_MS = 45000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 export class MatchHub {
   constructor(state, env) {
@@ -39,10 +40,9 @@ export class MatchHub {
     }
   }
 
-  // 7일(168시간) 지난 글 자동 삭제 필터
+  // 7일(168시간) 지난 글만 자동 제거
   filterExpiredPosts(posts) {
     if (!Array.isArray(posts)) return [];
-    const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
     const now = Date.now();
     return posts.filter(
       (p) => p && typeof p.createdAt === "number" && (now - p.createdAt) < SEVEN_DAYS_MS
@@ -55,16 +55,15 @@ export class MatchHub {
 
     const validPosts = this.filterExpiredPosts(rawPosts);
     if (validPosts.length !== rawPosts.length) {
-      await this.state.storage.put("board_posts", validPosts.slice(0, 50));
+      await this.state.storage.put("board_posts", validPosts);
     }
     return validPosts;
   }
 
   async saveBoardPosts(posts) {
     const validPosts = this.filterExpiredPosts(posts);
-    const trimmed = validPosts.slice(0, 50);
-    await this.state.storage.put("board_posts", trimmed);
-    return trimmed;
+    await this.state.storage.put("board_posts", validPosts);
+    return validPosts;
   }
 
   clearDisconnectTimer(clientId) {
