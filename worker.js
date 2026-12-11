@@ -1,3 +1,9 @@
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type"
+};
+
 export class MatchHub {
   constructor(state, env) {
     this.state = state;
@@ -83,7 +89,8 @@ export class MatchHub {
 
       if (this.isCompatible(me, other)) {
         this.queue.splice(i, 1);
-        this.removeFromQueue(clientId);
+        const myIdx = this.queue.indexOf(clientId);
+        if (myIdx !== -1) this.queue.splice(myIdx, 1);
 
         const roomId = "room-" + crypto.randomUUID().slice(0, 8);
         me.state = "chat";
@@ -149,16 +156,15 @@ export class MatchHub {
   jsonResponse(data, status = 200) {
     return new Response(JSON.stringify(data), {
       status,
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type"
-      }
+      headers: Object.assign({ "Content-Type": "application/json; charset=utf-8" }, CORS_HEADERS)
     });
   }
 
   async fetch(request) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
     const url = new URL(request.url);
 
     // 1. 게시판 글 목록 조회 (7일 지난 글 자동 제거 후 반환)
@@ -245,7 +251,7 @@ export class MatchHub {
 
     if (url.pathname === "/ws") {
       if (request.headers.get("Upgrade") !== "websocket") {
-        return new Response("Expected WebSocket", { status: 426 });
+        return new Response("Expected WebSocket", { status: 426, headers: CORS_HEADERS });
       }
 
       const pair = new WebSocketPair();
@@ -316,3 +322,58 @@ export class MatchHub {
 
         if (msg.type === "leave_room") {
           this.leaveRoom(clientId);
+          return;
+        }
+
+        if (msg.type === "chat_msg") {
+          const text = String(msg.text || "").trim().slice(0, 300);
+          if (!text || !s.partnerId) return;
+          const partner = this.sessions.get(s.partnerId);
+          if (partner && partner.ws) {
+            this.sendJson(partner.ws, {
+              type: "chat_msg",
+              senderNick: s.nick,
+              text
+            });
+          }
+          return;
+        }
+
+        if (msg.type === "typing") {
+          if (!s.partnerId) return;
+          const partner = this.sessions.get(s.partnerId);
+          if (partner && partner.ws) {
+            this.sendJson(partner.ws, {
+              type: "typing",
+              isTyping: Boolean(msg.isTyping)
+            });
+          }
+        }
+      });
+
+      server.addEventListener("close", () => {
+        this.cleanupSession(clientId, server);
+      });
+
+      server.addEventListener("error", () => {
+        this.cleanupSession(clientId, server);
+      });
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return this.jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const id = env.MATCH_HUB.idFromName("global");
+    const stub = env.MATCH_HUB.get(id);
+    return stub.fetch(request);
+  }
+};
