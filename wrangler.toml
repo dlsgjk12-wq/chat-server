@@ -1,1 +1,11 @@
+name = "snowy-cake-bd6f"
+main = "worker.js"
+compatibility_date = "2024-12-01"
 
+[[durable_objects.bindings]]
+name = "MATCH_HUB"
+class_name = "MatchHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MatchHub"]
