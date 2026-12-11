@@ -7,6 +7,9 @@ const CORS_HEADERS = {
 const RECONNECT_GRACE_MS = 45000;
 const DEAD_CONN_MS = 50000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const ADMIN_MAX_FAILS = 5;
+const ADMIN_LOCK_MS = 10 * 60 * 1000;
+const MAX_PICKS = 2;
 
 export class MatchHub {
   constructor(state, env) {
@@ -16,6 +19,7 @@ export class MatchHub {
     this.queue = [];
     this.rooms = new Map();
     this.disconnectTimers = new Map();
+    this.adminFails = new Map(); // ip -> { n, until }
 
     // 죽은 연결 청소 (ping이 오래 안 오면 끊김 처리)
     setInterval(() => {
@@ -92,11 +96,22 @@ export class MatchHub {
     if (s && s.state === "queue") s.state = "lobby";
   }
 
+  // 선택 키: "u:유닛" 또는 "m:유닛/멤버"
+  // 같은 키이거나, 한쪽이 유닛 전체이고 다른 쪽이 그 유닛의 멤버면 겹친 것으로 본다
+  picksOverlap(x, y) {
+    if (x === y) return true;
+    const unitOf = (k) => (k.startsWith("m:") ? k.slice(2).split("/")[0] : k.slice(2));
+    const isUnit = (k) => k.startsWith("u:");
+    if (isUnit(x) && unitOf(x) === unitOf(y)) return true;
+    if (isUnit(y) && unitOf(y) === unitOf(x)) return true;
+    return false;
+  }
+
   hasSharedUnit(a, b) {
     const listA = Array.isArray(a.units) ? a.units : [];
     const listB = Array.isArray(b.units) ? b.units : [];
     if (!listA.length || !listB.length) return false;
-    return listA.some((u) => listB.includes(u));
+    return listA.some((x) => listB.some((y) => this.picksOverlap(x, y)));
   }
 
   isCompatible(a, b) {
@@ -198,7 +213,49 @@ export class MatchHub {
 
   normalizeUnits(units) {
     if (!Array.isArray(units)) return [];
-    return units.map((u) => String(u || "").slice(0, 40)).filter(Boolean).slice(0, 2);
+    return units
+      .map((u) => String(u || "").slice(0, 80))
+      .filter((u) => /^(u:|m:)/.test(u) && u.length > 2)
+      .slice(0, MAX_PICKS);
+  }
+
+  getIp(request) {
+    return request.headers.get("CF-Connecting-IP") || "unknown";
+  }
+
+  adminLocked(ip) {
+    const f = this.adminFails.get(ip);
+    if (!f) return false;
+    if (f.until && Date.now() < f.until) return true;
+    if (f.until && Date.now() >= f.until) this.adminFails.delete(ip);
+    return false;
+  }
+
+  // 관리자 키 확인 (틀리면 횟수 누적, 초과 시 잠금)
+  checkAdmin(request, key) {
+    const ip = this.getIp(request);
+    if (this.adminLocked(ip)) return "LOCKED";
+    const real = this.env && this.env.ADMIN_KEY ? String(this.env.ADMIN_KEY) : "";
+    const given = String(key || "");
+    let ok = real.length > 0 && given.length === real.length;
+    if (ok) {
+      let diff = 0;
+      for (let i = 0; i < real.length; i++) diff |= real.charCodeAt(i) ^ given.charCodeAt(i);
+      ok = diff === 0;
+    }
+    if (ok) {
+      this.adminFails.delete(ip);
+      return "OK";
+    }
+    const f = this.adminFails.get(ip) || { n: 0, until: 0 };
+    f.n += 1;
+    if (f.n >= ADMIN_MAX_FAILS) {
+      f.until = Date.now() + ADMIN_LOCK_MS;
+      f.n = 0;
+    }
+    this.adminFails.set(ip, f);
+    if (this.adminFails.size > 500) this.adminFails.clear();
+    return f.until && Date.now() < f.until ? "LOCKED" : "BAD";
   }
 
   jsonResponse(data, status = 200) {
@@ -229,13 +286,13 @@ export class MatchHub {
       const content = String(body.content || "").trim().slice(0, 250);
       if (!content) return this.jsonResponse({ ok: false, error: "EMPTY_CONTENT" }, 400);
 
-      const postUnits = Array.isArray(body.units) ? body.units.slice(0, 2).map((u) => String(u).slice(0, 40)) : [];
+      const postUnits = this.normalizeUnits(body.units);
       const newPost = {
         id: "post-" + Date.now().toString(36) + "-" + crypto.randomUUID().slice(0, 4),
         authorId: String(body.authorId || "").slice(0, 40),
         nick: String(body.nick || "앙스타 P").slice(0, 40),
         units: postUnits,
-        unit: postUnits[0] || "OTHER",
+        cp: body.cp === true,
         content,
         comments: [],
         createdAt: Date.now()
@@ -310,6 +367,38 @@ export class MatchHub {
       }
 
       const saved = await this.saveBoardPosts(posts.filter((p) => p.id !== postId));
+      this.broadcastBoardUpdate(saved);
+      return this.jsonResponse({ ok: true, posts: saved });
+    }
+
+    // 관리자: 키 확인
+    if (url.pathname === "/admin/check" && request.method === "POST") {
+      const body = await this.readBody(request);
+      const r = this.checkAdmin(request, body.adminKey);
+      if (r === "OK") return this.jsonResponse({ ok: true });
+      return this.jsonResponse({ ok: false, error: r === "LOCKED" ? "LOCKED" : "BAD_KEY" }, r === "LOCKED" ? 429 : 403);
+    }
+
+    // 관리자: 글/댓글 삭제 (요청마다 키 확인)
+    if (url.pathname === "/admin/delete" && request.method === "POST") {
+      const body = await this.readBody(request);
+      const r = this.checkAdmin(request, body.adminKey);
+      if (r !== "OK") {
+        return this.jsonResponse({ ok: false, error: r === "LOCKED" ? "LOCKED" : "BAD_KEY" }, r === "LOCKED" ? 429 : 403);
+      }
+      const postId = String(body.postId || "");
+      const commentId = String(body.commentId || "");
+      const posts = await this.getBoardPosts();
+      let next = posts;
+      if (commentId) {
+        const target = posts.find((p) => p.id === postId);
+        if (target && Array.isArray(target.comments)) {
+          target.comments = target.comments.filter((c) => c.id !== commentId);
+        }
+      } else {
+        next = posts.filter((p) => p.id !== postId);
+      }
+      const saved = await this.saveBoardPosts(next);
       this.broadcastBoardUpdate(saved);
       return this.jsonResponse({ ok: true, posts: saved });
     }
