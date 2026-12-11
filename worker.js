@@ -2,9 +2,9 @@ export class MatchHub {
   constructor(state, env) {
     this.state = state;
     this.env = env;
-    this.sessions = new Map(); // clientId -> { ws, nick, lang, matchLangMode, state, roomId, partnerId }
-    this.queue = [];       // waiting clientIds
-    this.rooms = new Map();    // roomId -> { a: clientId, b: clientId }
+    this.sessions = new Map();
+    this.queue = [];
+    this.rooms = new Map();
   }
 
   sendJson(ws, payload) {
@@ -19,6 +19,40 @@ export class MatchHub {
     for (const s of this.sessions.values()) {
       this.sendJson(s.ws, { type: "online_count", count });
     }
+  }
+
+  broadcastBoardUpdate(posts) {
+    for (const s of this.sessions.values()) {
+      this.sendJson(s.ws, { type: "board_updated", posts });
+    }
+  }
+
+  // 7일(168시간) 지난 글 자동 삭제 필터
+  filterExpiredPosts(posts) {
+    if (!Array.isArray(posts)) return [];
+    const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    return posts.filter(
+      (p) => p && typeof p.createdAt === "number" && (now - p.createdAt) < SEVEN_DAYS_MS
+    );
+  }
+
+  async getBoardPosts() {
+    const rawPosts = await this.state.storage.get("board_posts");
+    if (!Array.isArray(rawPosts)) return [];
+
+    const validPosts = this.filterExpiredPosts(rawPosts);
+    if (validPosts.length !== rawPosts.length) {
+      await this.state.storage.put("board_posts", validPosts.slice(0, 50));
+    }
+    return validPosts;
+  }
+
+  async saveBoardPosts(posts) {
+    const validPosts = this.filterExpiredPosts(posts);
+    const trimmed = validPosts.slice(0, 50);
+    await this.state.storage.put("board_posts", trimmed);
+    return trimmed;
   }
 
   removeFromQueue(clientId) {
@@ -112,25 +146,101 @@ export class MatchHub {
     this.broadcastOnlineCount();
   }
 
+  jsonResponse(data, status = 200) {
+    return new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type"
+      }
+    });
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
 
+    // 1. 게시판 글 목록 조회 (7일 지난 글 자동 제거 후 반환)
+    if (url.pathname === "/board" && request.method === "GET") {
+      const posts = await this.getBoardPosts();
+      return this.jsonResponse({ ok: true, posts });
+    }
+
+    // 2. 게시판 새 글 작성
+    if (url.pathname === "/board" && request.method === "POST") {
+      let body = {};
+      try { body = await request.json(); } catch (_) {}
+      const content = String(body.content || "").trim().slice(0, 250);
+      if (!content) return this.jsonResponse({ ok: false, error: "EMPTY_CONTENT" }, 400);
+
+      const postUnits = Array.isArray(body.units) ? body.units.slice(0, 2) : [];
+      const newPost = {
+        id: "post-" + Date.now().toString(36) + "-" + crypto.randomUUID().slice(0, 4),
+        authorId: String(body.authorId || "").slice(0, 40),
+        nick: String(body.nick || "앙스타 P").slice(0, 40),
+        units: postUnits,
+        unit: postUnits[0] || "OTHER",
+        content,
+        comments: [],
+        createdAt: Date.now()
+      };
+
+      const posts = await this.getBoardPosts();
+      posts.unshift(newPost);
+      const saved = await this.saveBoardPosts(posts);
+      this.broadcastBoardUpdate(saved);
+      return this.jsonResponse({ ok: true, posts: saved });
+    }
+
+    // 3. 게시판 댓글 작성
+    if (url.pathname === "/board/comment" && request.method === "POST") {
+      let body = {};
+      try { body = await request.json(); } catch (_) {}
+      const postId = String(body.postId || "");
+      const text = String(body.text || "").trim().slice(0, 200);
+      if (!postId || !text) return this.jsonResponse({ ok: false, error: "INVALID_INPUT" }, 400);
+
+      const posts = await this.getBoardPosts();
+      const target = posts.find((p) => p.id === postId);
+      if (!target) return this.jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
+
+      if (!Array.isArray(target.comments)) target.comments = [];
+      target.comments.push({
+        id: "cmt-" + Date.now().toString(36) + "-" + crypto.randomUUID().slice(0, 4),
+        authorId: String(body.authorId || "").slice(0, 40),
+        authorNick: String(body.authorNick || "앙스타 P").slice(0, 40),
+        text,
+        createdAt: Date.now()
+      });
+
+      const saved = await this.saveBoardPosts(posts);
+      this.broadcastBoardUpdate(saved);
+      return this.jsonResponse({ ok: true, posts: saved });
+    }
+
+    // 4. 게시판 글 삭제 (본인 글만)
+    if (url.pathname === "/board/delete" && request.method === "POST") {
+      let body = {};
+      try { body = await request.json(); } catch (_) {}
+      const postId = String(body.postId || "");
+      const authorId = String(body.authorId || "");
+
+      const posts = await this.getBoardPosts();
+      const filtered = posts.filter((p) => !(p.id === postId && p.authorId === authorId));
+      const saved = await this.saveBoardPosts(filtered);
+      this.broadcastBoardUpdate(saved);
+      return this.jsonResponse({ ok: true, posts: saved });
+    }
+
     if (url.pathname === "/health") {
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          mode: "durable-object",
-          online: this.sessions.size,
-          waiting: this.queue.length,
-          rooms: this.rooms.size
-        }),
-        {
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Access-Control-Allow-Origin": "*"
-          }
-        }
-      );
+      return this.jsonResponse({
+        ok: true,
+        mode: "durable-object",
+        online: this.sessions.size,
+        waiting: this.queue.length,
+        rooms: this.rooms.size
+      });
     }
 
     if (url.pathname === "/ws") {
@@ -167,11 +277,7 @@ export class MatchHub {
 
       server.addEventListener("message", (event) => {
         let msg = null;
-        try {
-          msg = JSON.parse(event.data);
-        } catch (_) {
-          return;
-        }
+        try { msg = JSON.parse(event.data); } catch (_) { return; }
         if (!msg || !msg.type) return;
 
         const s = this.sessions.get(clientId);
@@ -210,84 +316,3 @@ export class MatchHub {
 
         if (msg.type === "leave_room") {
           this.leaveRoom(clientId);
-          return;
-        }
-
-        if (msg.type === "chat_msg") {
-          const text = String(msg.text || "").trim().slice(0, 300);
-          if (!text || !s.partnerId) return;
-          const partner = this.sessions.get(s.partnerId);
-          if (partner && partner.roomId === s.roomId) {
-            this.sendJson(partner.ws, {
-              type: "chat_msg",
-              senderNick: s.nick,
-              text
-            });
-          }
-          return;
-        }
-
-        if (msg.type === "typing") {
-          if (!s.partnerId) return;
-          const partner = this.sessions.get(s.partnerId);
-          if (partner && partner.roomId === s.roomId) {
-            this.sendJson(partner.ws, {
-              type: "typing",
-              isTyping: Boolean(msg.isTyping)
-            });
-          }
-        }
-      });
-
-      server.addEventListener("close", () => this.cleanupSession(clientId, server));
-      server.addEventListener("error", () => this.cleanupSession(clientId, server));
-
-      return new Response(null, { status: 101, webSocket: client });
-    }
-
-    return new Response(JSON.stringify({ ok: true, mode: "durable-object" }), {
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "Access-Control-Allow-Origin": "*"
-      }
-    });
-  }
-}
-
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type"
-        }
-      });
-    }
-
-    if (!env.MATCH_HUB) {
-      return new Response(
-        JSON.stringify({
-          ok: false,
-          error: "MISSING_MATCH_HUB_BINDING",
-          message: "Durable Object binding MATCH_HUB is not configured."
-        }),
-        {
-          status: 500,
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Access-Control-Allow-Origin": "*"
-          }
-        }
-      );
-    }
-
-    const id = env.MATCH_HUB.idFromName("global-hub");
-    const stub = env.MATCH_HUB.get(id);
-    return stub.fetch(request);
-  }
-};
