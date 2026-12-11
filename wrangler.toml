@@ -1,4 +1,4 @@
-name = "snowy-cake-bd6f"
+name = "chat-server"
 main = "worker.js"
 compatibility_date = "2024-12-01"
 
