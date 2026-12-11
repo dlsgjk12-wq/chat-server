@@ -7,10 +7,7 @@ const CORS_HEADERS = {
 const RECONNECT_GRACE_MS = 45000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 // Cloudflare Secrets/Vars에 ADMIN_KEY가 있으면 우선 사용하고, 없으면 아래 기본값을 사용합니다.
-const FALLBACK_ADMIN_KEY = "8472916305"
-
-
-";
+const FALLBACK_ADMIN_KEY = "8472916305";
 
 export class MatchHub {
   constructor(state, env) {
@@ -56,7 +53,6 @@ export class MatchHub {
     }
   }
 
-  // 7일(168시간) 지난 글만 자동 제거
   filterExpiredPosts(posts) {
     if (!Array.isArray(posts)) return [];
     const now = Date.now();
@@ -126,7 +122,7 @@ export class MatchHub {
       if (otherId === clientId) continue;
 
       const other = this.sessions.get(otherId);
-      if (!other || other.state !== "queue" || other.roomId) continue;
+      if (!other || !other.ws || other.ws.readyState !== 1 || other.state !== "queue" || other.roomId) continue;
 
       if (this.isCompatible(me, other)) {
         this.queue.splice(i, 1);
@@ -237,7 +233,6 @@ export class MatchHub {
 
     const url = new URL(request.url);
 
-    // 0. 제작자 비밀번호 검증
     if (url.pathname === "/board/admin/auth" && request.method === "POST") {
       let body = {};
       try { body = await request.json(); } catch (_) {}
@@ -247,13 +242,11 @@ export class MatchHub {
       return this.jsonResponse({ ok: true, admin: true });
     }
 
-    // 1. 게시판 글 목록 조회 (7일 지난 글 자동 제거 후 반환)
     if (url.pathname === "/board" && request.method === "GET") {
       const posts = await this.getBoardPosts();
       return this.jsonResponse({ ok: true, posts });
     }
 
-    // 2. 게시판 새 글 작성
     if (url.pathname === "/board" && request.method === "POST") {
       let body = {};
       try { body = await request.json(); } catch (_) {}
@@ -279,7 +272,6 @@ export class MatchHub {
       return this.jsonResponse({ ok: true, posts: saved });
     }
 
-    // 3. 게시판 댓글 작성
     if (url.pathname === "/board/comment" && request.method === "POST") {
       let body = {};
       try { body = await request.json(); } catch (_) {}
@@ -305,7 +297,6 @@ export class MatchHub {
       return this.jsonResponse({ ok: true, posts: saved });
     }
 
-    // 4. 게시판 댓글 삭제 (인증된 제작자만 가능)
     if (url.pathname === "/board/comment/delete" && request.method === "POST") {
       let body = {};
       try { body = await request.json(); } catch (_) {}
@@ -329,7 +320,6 @@ export class MatchHub {
       return this.jsonResponse({ ok: true, posts: saved });
     }
 
-    // 5. 게시판 글 삭제 (본인 글이거나 인증된 제작자일 때만 가능)
     if (url.pathname === "/board/delete" && request.method === "POST") {
       let body = {};
       try { body = await request.json(); } catch (_) {}
@@ -390,8 +380,19 @@ export class MatchHub {
       const activeRoomId = prev && prev.roomId ? prev.roomId : null;
       const activePartnerId = prev && prev.partnerId ? prev.partnerId : null;
       const partnerSession = activePartnerId ? this.sessions.get(activePartnerId) : null;
+      const roomEntry = activeRoomId ? this.rooms.get(activeRoomId) : null;
 
-      if (activeRoomId && activePartnerId && partnerSession && partnerSession.roomId === activeRoomId) {
+      const isValidRoomRestore = Boolean(
+        activeRoomId &&
+        activePartnerId &&
+        roomEntry &&
+        (roomEntry.a === clientId || roomEntry.b === clientId) &&
+        partnerSession &&
+        partnerSession.roomId === activeRoomId &&
+        partnerSession.partnerId === clientId
+      );
+
+      if (isValidRoomRestore) {
         this.sessions.set(clientId, {
           ws: server,
           nick,
@@ -409,6 +410,9 @@ export class MatchHub {
           partnerNick: partnerSession.nick
         });
       } else {
+        if (activeRoomId) {
+          this.closeRoomCompletely(clientId, true);
+        }
         this.sessions.set(clientId, {
           ws: server,
           nick,
@@ -474,14 +478,24 @@ export class MatchHub {
 
         if (msg.type === "chat_msg") {
           const text = String(msg.text || "").trim().slice(0, 300);
-          if (!text || !s.partnerId) return;
+          if (!text) return;
+
+          if (!s.partnerId || !s.roomId) {
+            this.sendJson(server, { type: "chat_send_failed" });
+            return;
+          }
+
           const partner = this.sessions.get(s.partnerId);
-          if (partner && partner.ws) {
-            this.sendJson(partner.ws, {
-              type: "chat_msg",
-              senderNick: s.nick,
-              text
-            });
+          const delivered = partner && partner.ws && partner.ws.readyState === 1
+            ? this.sendJson(partner.ws, {
+                type: "chat_msg",
+                senderNick: s.nick,
+                text
+              })
+            : false;
+
+          if (!delivered) {
+            this.sendJson(server, { type: "chat_send_failed" });
           }
           return;
         }
@@ -489,7 +503,7 @@ export class MatchHub {
         if (msg.type === "typing") {
           if (!s.partnerId) return;
           const partner = this.sessions.get(s.partnerId);
-          if (partner && partner.ws) {
+          if (partner && partner.ws && partner.ws.readyState === 1) {
             this.sendJson(partner.ws, {
               type: "typing",
               isTyping: Boolean(msg.isTyping)
